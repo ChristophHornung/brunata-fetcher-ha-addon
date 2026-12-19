@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.2
+
+- ✨ New sensor "Kaltwasser vs. Gebäude (Monat)" compares your cold-water
+  use with the building average for the current month alone. Run the
+  comparison backfill once to fill its history back to 2023.
+- 🐛 The history backfill is ready for upcoming Home Assistant versions.
+  Requires Home Assistant 2025.11 or newer.
+
 ## 0.4.1
 
 - ✨ The "vs. Gebäude" sensors now keep long-term history, so they can be

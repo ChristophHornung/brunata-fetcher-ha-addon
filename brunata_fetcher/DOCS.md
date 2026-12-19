@@ -2,7 +2,8 @@
 
 Pulls heating, cold-water and warm-water consumption from the Brunata
 München Nutzerportal (BRUdirekt) and publishes it to Home Assistant as
-MQTT sensors — ready for the Energy Dashboard.
+MQTT sensors — ready for the Energy Dashboard. Requires Home Assistant
+2025.11 or newer.
 
 ## Configuration
 
@@ -25,8 +26,9 @@ Entities appear under the **BRUdirekt** device, plus one device per room:
 - A weather-adjusted ("witterungsbereinigt") companion for each heating
   sensor
 - Per-room heating breakdown in kWh
-- Building-average comparison — your usage as a percentage of the
-  building average
+- Building-average comparison — your year-to-date usage as a percentage
+  of the building average. Cold water also has a "(Monat)" sensor for the
+  current month alone, which is Brunata's estimate until the month closes
 - A portal-health sensor, plus a notification if a fetch fails
 
 You can rename any entity in Home Assistant without breaking the add-on.
@@ -45,10 +47,12 @@ re-run.
 
 To fill the "vs. Gebäude" sensors' monthly history (your year-to-date
 usage as a % of the building average at each month-end, back to 2023 —
-the same figure the live sensor shows), publish to topic
+the same figure the live sensor shows; "(Monat)" gets each month's own
+percentage), publish to topic
 `brunata_fetcher/cmd/backfill_comparison` the same way. It only adds
 statistics rows for closed months and doesn't touch the energy history,
-so it is safe to run on its own and to re-run.
+so it is safe to run on its own and to re-run. Re-run it now and then to
+record the final "(Monat)" percentage of months that have since closed.
 
 ## Troubleshooting
 
@@ -56,6 +60,9 @@ so it is safe to run on its own and to re-run.
 - `LOGIN_FAILED` in the log → check your `email` and `password`.
 - No entities appear → make sure the Home Assistant MQTT integration is
   set up and the broker is reachable.
+- The heating or warm-water "vs. Gebäude" value looks off early in the
+  year → the portal only provides whole numbers for that comparison, so
+  the percentage is rough until more consumption has added up.
 - Values haven't changed in days → almost always normal. Brunata
   recomputes the current month's "Prognose" (forecast) on an irregular
   schedule and it can sit unchanged for several days at a time. Compare

@@ -27,6 +27,9 @@ Output on success::
                 "Kaltwasser": 109.2,
                 "Warmwasser": 90.5
             },
+            "comparison_month_pct": {      # same, latest month on its own
+                "Kaltwasser": 95.0
+            },
             "rooms_kwh": {                 # heating, recalculated to kWh
                 "Bad": 329.5,
                 ...
@@ -85,6 +88,12 @@ _ENERGY_TYPE_KOTYP: dict[str, tuple[str, bool]] = {
     "Kaltwasser": ("KW01", False),
     "Warmwasser": ("WW01", True),
 }
+
+# Cost types whose building comparison is precise enough to difference two
+# month-ends into a single month's ratio. The portal rounds Heizung and
+# Warmwasser to whole kWh/m2, which makes their monthly differences useless
+# (see docs/portal-api.md).
+MONTHLY_COMPARISON_TYPES: tuple[str, ...] = ("Kaltwasser",)
 
 # Display names for the room codes the portal returns. Anything outside this
 # map is exposed under its raw code so we don't drop unfamiliar rooms.
@@ -522,6 +531,44 @@ def _parse_monthly(payload: dict) -> tuple[float | None, str | None]:
     return round(total, 2), latest_date or None
 
 
+def _comparison_row(payload: dict) -> tuple[float, float] | None:
+    """Return YTD ``(your_consumption, building_average)``, or None."""
+    for row in _results(payload):
+        you = _to_float(row.get("Verbrauch"))
+        them = _to_float(row.get("LgVerbrauch"))
+        if you is not None and them is not None:
+            return you, them
+    return None
+
+
+def _month_comparison_pct(
+    current: tuple[float, float] | None, previous: tuple[float, float] | None
+) -> float | None:
+    """Return one month's your / building x 100 from two YTD month-end pairs.
+
+    ``previous`` is ``(0.0, 0.0)`` for the first month of a year. None if a
+    side is missing or the building average did not grow, e.g. because the
+    portal has no value for the in-progress month yet.
+    """
+    if current is None or previous is None:
+        return None
+    you = round(current[0] - previous[0], 2)
+    them = round(current[1] - previous[1], 2)
+    if you < 0 or them <= 0:
+        return None
+    return round(you / them * 100, 1)
+
+
+def _previous_month_end(month_end_iso: str) -> str | None:
+    """Return the month-end before ``month_end_iso``; None for January."""
+    from datetime import date as _date, timedelta as _timedelta
+
+    month_end = _date.fromisoformat(month_end_iso)
+    if month_end.month == 1:
+        return None
+    return (month_end.replace(day=1) - _timedelta(days=1)).isoformat()
+
+
 def _parse_comparison(payload: dict) -> float | None:
     """Return your-consumption / building-average × 100, or None."""
     for row in _results(payload):
@@ -819,6 +866,22 @@ async def _fetch_all(client, energy_types: list[str]) -> dict:
             )
         )
         index_map.append(("comparison", energy_type))
+        # The single-month ratio also needs the YTD pair one month earlier.
+        previous_bis_iso = _previous_month_end(bis_iso)
+        if energy_type in MONTHLY_COMPARISON_TYPES and previous_bis_iso:
+            inner_gets.append(
+                _build_uvi_inner_get(
+                    "CumuConsLGCompSet",
+                    [
+                        f"Nutzein eq '{nutzein}'",
+                        f"Bis eq datetime'{previous_bis_iso}T00:00:00'",
+                        f"Kotyp eq '{kotyp}'",
+                        f"InKwh eq {in_kwh_lit}",
+                        "KJahr eq true",
+                    ],
+                )
+            )
+            index_map.append(("comparison_previous", energy_type))
 
     # Weather-adjusted Heizung — same monthly set, IsWeatherAdjusted=true.
     # We only do it for Heizung since heating is the only cost type where
@@ -867,7 +930,10 @@ async def _fetch_all(client, energy_types: list[str]) -> dict:
         "bis_iso": official_last_update_iso,
         "query_bis_iso": bis_iso,
         "comparison_pct": {},
+        "comparison_month_pct": {},
     }
+    comparison_current: dict[str, tuple[float, float] | None] = {}
+    comparison_previous: dict[str, tuple[float, float] | None] = {}
     heating_total_kwh: float | None = None
     heating_wb_total_kwh: float | None = None
     rooms_payload: dict | None = None
@@ -884,8 +950,20 @@ async def _fetch_all(client, energy_types: list[str]) -> dict:
             heating_wb_total_kwh = total
         elif kind == "comparison":
             out["comparison_pct"][energy_type] = _parse_comparison(payload)
+            comparison_current[energy_type] = _comparison_row(payload)
+        elif kind == "comparison_previous":
+            comparison_previous[energy_type] = _comparison_row(payload)
         elif kind == "rooms":
             rooms_payload = payload
+
+    for energy_type in MONTHLY_COMPARISON_TYPES:
+        if energy_type not in comparison_current:
+            continue
+        # No earlier month was queried in January: YTD starts from zero.
+        previous = comparison_previous.get(energy_type, (0.0, 0.0))
+        out["comparison_month_pct"][energy_type] = _month_comparison_pct(
+            comparison_current[energy_type], previous
+        )
 
     rooms_pct: dict[str, float] = {}
     rooms_kwh: dict[str, float] = {}

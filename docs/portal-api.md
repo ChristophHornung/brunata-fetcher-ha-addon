@@ -140,7 +140,7 @@ These parameters appear in `$filter` clauses on the relevant entity sets.
 | `Kotyp` | Cost type (Kostenart) | `HZ01` Heizung, `KW01` Kaltwasser, `WW01` Warmwasser |
 | `InKwh` | "kWh vs. Einheiten" toggle | `true` = values reported in kWh, `false` = values in Verbrauchswerteinheiten ("Einh." = allocator units). Kaltwasser is always `false` because m³ isn't kWh-convertible. |
 | `IsWeatherAdjusted` | "Witterungsbereinigt" toggle | `true` / `false`. Only meaningful for Heizung. UVI sends this explicitly; the dashboard omits it (server treats omission as `false`). |
-| `KJahr` | "Kalenderjahr" — building-comparison mode | `true` = compare against full calendar year of building, used by `CumuConsLGCompSet` |
+| `KJahr` | "Kalenderjahr" — sent by the frontend for `CumuConsLGCompSet` | No observed effect: for Heizung and Warmwasser, `true`, `false` and omitting it return the same values, and the response always echoes `false`. We keep sending `true`, like the frontend. |
 
 `InKwh=true` is what HA wants. We never expose `InKwh=false` results.
 
@@ -194,20 +194,72 @@ To get per-room **kWh**, we don't use `Verbrauch` directly — we compute
 
 ### `NP_UVI_SRV/CumuConsLGCompSet`
 
-Building-average comparison (Liegenschaftsvergleich).
+Building-average comparison (Liegenschaftsvergleich). Values are cumulative
+from January 1 through `Bis`.
 
 **Filter:** `Nutzein, Bis, Kotyp, InKwh, KJahr=true`
+
+The response has three rows, told apart by `Vbkz`. Your own value is the
+`"I"` row, which has always come first; the meaning of the `"Y"` and `"Z"`
+rows is unknown.
 
 **Per-row fields:**
 
 | Field | Meaning |
 |---|---|
-| `Verbrauch` | Your consumption |
-| `LgVerbrauch` | Building average |
-| `Vbkz` | Comparison flag — `"I"` if you're in line with the building, others TBD |
+| `Verbrauch` | Your consumption (in the `"I"` row), normalized — see below |
+| `LgVerbrauch` | Building average, same unit; identical in all three rows |
+| `MassreadTxt` | Display unit, including the normalization (e.g. `kWh/m²`) |
+| `Vbkz` | Row type: `"I"` (you), `"Y"`, `"Z"` |
 | `Refnutzer` | Reference user (anonymous) |
 
 Comparison percentage we expose: `your / building × 100`.
+
+**Units and precision** (probed 2026-12-19 over all month-ends of 2025).
+Unlike `CumuConsumptionMonSet`, the values are normalized, and they arrive
+already rounded:
+
+| Cost type | `InKwh` | Unit | Precision |
+|---|---|---|---|
+| Heizung | `true` | kWh/m² | whole numbers |
+| Heizung | `false` | Einh./m² | whole numbers |
+| Warmwasser | `true` | kWh/m² | whole numbers |
+| Warmwasser | `false` | m³/m² | two decimals, but the values are well below 1 |
+| Kaltwasser | `false` | m³/Nutzeinheit | two decimals |
+
+#### Why there is no per-month comparison for Heizung and Warmwasser
+
+A single month's ratio would be the difference between two month-ends,
+`(you_m - you_{m-1}) / (building_m - building_{m-1})`. With whole numbers
+each difference can be off by almost 1, which is far too much for monthly
+values. Made-up example: you go from 50 to 62 and the building from 40 to 48,
+so the month reads 12 / 8 = 150%, but the true ratio can be anywhere from
+about 120% to 185%. In summer the heating difference is simply 0 / 0.
+
+We found no way to get unrounded values:
+
+- `InKwh=false` only changes the unit; the resolution is barely better.
+- `KJahr` has no effect (see [Query parameters](#query-parameters)).
+- `NP_DASHBOARD_SRV/CumuConsLGCompSet` returns identical numbers.
+- `$metadata` declares both fields as plain `Edm.String` (`MaxLength=36`),
+  with no precision or scale.
+
+Your own monthly consumption is available precisely from
+`CumuConsumptionMonSet`, but that doesn't help: the building average is the
+rounded side.
+
+Kaltwasser is precise enough, so it gets `kaltwasser_vs_avg_month`, computed
+from two consecutive month-ends (January uses its own value, since the totals
+restart each year). Two things to know about the responses:
+
+- For the in-progress month, `Bis` = end of the current month returns an
+  estimate for both sides, just like `CumuConsumptionMonSet` (`Vbkz='E'`
+  there). The comparison set itself has no flag for it.
+- Months before the unit had remotely readable meters return an OData error,
+  `/BME/NP_UVI/001` ("Ihre Nutzeinheit ist nicht Smart- oder Fernfunkfähig."),
+  even though `DatesSet` lists the whole year. The totals start at zero in the
+  first month with data. A `Bis` in a year that hasn't started yet returns
+  `/BME/NP_UVI/002` instead.
 
 ### `NP_DASHBOARD_SRV/CumuConsMonCompSet`
 

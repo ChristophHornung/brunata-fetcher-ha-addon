@@ -31,7 +31,8 @@ Keywords: Brunata München Nutzerportal, BRUdirekt, BRUNATA-METRONA.
 
 ## Requirements
 
-- Home Assistant OS / Supervised with Add-on Store
+- Home Assistant OS / Supervised with Add-on Store, Home Assistant
+  2025.11 or newer
 - An MQTT broker reachable from HA (e.g. `core-mosquitto`)
 - Brunata portal credentials (`email`, `password`)
 
@@ -64,7 +65,7 @@ Advanced options:
 ## Published entities
 
 A default setup (all three energy types, a typical apartment with six
-rooms) gives you ~23 entities under the **BRUdirekt** MQTT device,
+rooms) gives you ~24 entities under the **BRUdirekt** MQTT device,
 plus one device per room.
 
 Energy totals (`state_class: total_increasing`, Energy Dashboard ready):
@@ -94,6 +95,14 @@ average):
 - `sensor.brunata_fetcher_heizung_vs_avg`
 - `sensor.brunata_fetcher_kaltwasser_vs_avg`
 - `sensor.brunata_fetcher_warmwasser_vs_avg`
+- `sensor.brunata_fetcher_kaltwasser_vs_avg_month` — the current month
+  alone instead of the year to date. While the month is in progress both
+  sides are Brunata's estimate.
+
+There is no monthly version for Heizung and Warmwasser, and their
+percentages are rough early in the year: the portal only provides whole
+numbers for that comparison, so small totals round heavily. Kaltwasser
+comes with two decimals and isn't affected.
 
 Metadata + health:
 
@@ -144,7 +153,10 @@ To rebuild their history, publish to `brunata_fetcher/cmd/backfill_comparison`
 (empty payload) the same way. For every closed month-end since 2023 it queries
 `CumuConsLGCompSet` and imports your year-to-date usage as a % of the building
 average — the same figure the live sensor shows — as one statistics row per
-month. It doesn't touch the energy statistics and is safe to re-run.
+month. `kaltwasser_vs_avg_month` gets each month's own percentage instead.
+It doesn't touch the energy statistics and is safe to re-run. Re-run it now
+and then to record the final percentage of months that have since closed; the
+live sensor only ever sees the running estimate.
 
 ## How query success is evaluated
 

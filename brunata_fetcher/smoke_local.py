@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 
+from _brunata_api import _month_comparison_pct, _previous_month_end
+from _brunata_backfill import _monthly_comparison_rows
 from _brunata_scraper import _parse_german_number
 from server import (
     _clear_removed_energy_type_entities,
@@ -86,6 +88,9 @@ def _assert_discovery_and_state() -> None:
                 "Heizung": 151.3,
                 "Kaltwasser": 109.2,
             },
+            "comparison_month_pct": {
+                "Kaltwasser": 95.0,
+            },
             "rooms_kwh": {
                 "Kinderzimmer": 691.0,
                 "Küche": 94.0,
@@ -116,6 +121,7 @@ def _assert_discovery_and_state() -> None:
         "homeassistant/sensor/brunata_fetcher/heizung_wb/config",
         "homeassistant/sensor/brunata_fetcher/kaltwasser/config",
         "homeassistant/sensor/brunata_fetcher/kaltwasser_vs_avg/config",
+        "homeassistant/sensor/brunata_fetcher/kaltwasser_vs_avg_month/config",
         "homeassistant/sensor/brunata_fetcher/warmwasser/config",
         "homeassistant/sensor/brunata_fetcher/last_update/config",
         "homeassistant/sensor/brunata_fetcher/last_portal_query/config",
@@ -130,6 +136,7 @@ def _assert_discovery_and_state() -> None:
         "brunata_fetcher/sensor/heizung_wb/state",
         "brunata_fetcher/sensor/kaltwasser/state",
         "brunata_fetcher/sensor/kaltwasser_vs_avg/state",
+        "brunata_fetcher/sensor/kaltwasser_vs_avg_month/state",
         "brunata_fetcher/sensor/last_update/state",
         "brunata_fetcher/sensor/last_portal_query/state",
         "brunata_fetcher/sensor/next_portal_query/state",
@@ -257,9 +264,58 @@ def _assert_result_validation() -> None:
         raise AssertionError("Expected invalid result for malformed last_update_date")
 
 
+def _assert_monthly_comparison() -> None:
+    """Validate single-month ratios derived from year-to-date pairs."""
+
+    def payload(you: str, them: str) -> dict:
+        return {"d": {"results": [{"Verbrauch": you, "LgVerbrauch": them}]}}
+
+    not_metered = {"error": {"code": "/BME/NP_UVI/001"}}
+    other_error = {"error": {"code": "/BME/KP_MSG_CORE/224"}}
+    empty = {"d": {"results": []}}
+
+    cases = [
+        (((12.0, 10.0), (0.0, 0.0)), 120.0),  # January: YTD starts at zero
+        (((15.0, 16.0), (12.0, 10.0)), 50.0),
+        (((12.0, 10.0), (12.0, 10.0)), None),  # no new data yet
+        ((None, (12.0, 10.0)), None),
+        (((15.0, 16.0), None), None),
+    ]
+    for args, expected in cases:
+        value = _month_comparison_pct(*args)
+        if value != expected:
+            raise AssertionError(f"Month ratio {args}: {value} != {expected}")
+
+    if _previous_month_end("2024-03-31") != "2024-02-29":
+        raise AssertionError("Previous month-end should handle leap years")
+    if _previous_month_end("2026-01-31") is not None:
+        raise AssertionError("January has no previous month-end in its year")
+
+    months = ["2025-01-31", "2025-02-28", "2025-03-31", "2025-04-30"]
+    # Months before metering began keep the zero baseline.
+    rows = _monthly_comparison_rows(
+        months,
+        [not_metered, payload("3", "6"), payload("9", "12"), payload("12", "15")],
+    )
+    if rows != [(months[1], 50.0), (months[2], 100.0), (months[3], 100.0)]:
+        raise AssertionError(f"Unexpected rows for late start: {rows}")
+    # After a gap or error, the first month back must be skipped.
+    for hole in (empty, other_error, not_metered):
+        rows = _monthly_comparison_rows(
+            months, [payload("3", "6"), hole, payload("9", "12"), payload("12", "15")]
+        )
+        if rows != [(months[0], 50.0), (months[3], 100.0)]:
+            raise AssertionError(f"Unexpected rows around a gap: {rows}")
+    for hole in (empty, other_error):
+        rows = _monthly_comparison_rows(months[:2], [hole, payload("9", "12")])
+        if rows:
+            raise AssertionError(f"Missing January must not count as zero: {rows}")
+
+
 def main() -> None:
     """Run local smoke checks and print a short result."""
     _assert_parser()
+    _assert_monthly_comparison()
     _assert_discovery_and_state()
     _assert_result_validation()
     print("Smoke test passed: parser and MQTT payload generation look good")

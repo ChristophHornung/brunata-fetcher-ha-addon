@@ -1,11 +1,13 @@
 name: "Brunata Fetcher"
 description: "Fetches data from the Brunata Nutzerportal and publishes energy sensor data via MQTT Discovery."
-version: "0.4.1"
+version: "0.4.2"
 slug: "brunata_fetcher"
 url: "https://github.com/ChristophHornung/brunata-fetcher-ha-addon"
 init: false
 hassio_api: true
 homeassistant_api: true
+# First release whose statistics import accepts mean_type / unit_class.
+homeassistant: "2025.11.0"
 services:
   - "mqtt:want"
 arch:

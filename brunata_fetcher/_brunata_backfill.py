@@ -28,14 +28,17 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from _brunata_api import (
+    MONTHLY_COMPARISON_TYPES,
     _ENERGY_TYPE_KOTYP,
     _ROOM_LABELS,
     _SAP_CLIENT,
     _USER_AGENT,
     _UVI_BASE,
     _build_uvi_inner_get,
+    _comparison_row,
     _discover_user_context,
     _login_http,
+    _month_comparison_pct,
     _odata_batch_get,
     _parse_sap_date,
     _results,
@@ -78,6 +81,9 @@ _ENTITY_ID_FOR_ENERGY_TYPE: dict[str, tuple[str, str]] = {
     "Kaltwasser": ("sensor.brunata_fetcher_kaltwasser", "m³"),
     "Warmwasser": ("sensor.brunata_fetcher_warmwasser", "kWh"),
 }
+
+# HA unit-converter class per unit, sent as ``unit_class`` on import.
+_UNIT_CLASS_FOR_UNIT: dict[str, str] = {"kWh": "energy", "m³": "volume"}
 
 
 def _slug_for_room(name: str) -> str:
@@ -614,10 +620,12 @@ async def _push_statistics(
 
     metadata = {
         "has_mean": False,
+        "mean_type": 0,  # none
         "has_sum": True,
         "name": name,
         "source": "recorder",
         "statistic_id": statistic_id,
+        "unit_class": _UNIT_CLASS_FOR_UNIT.get(unit),
         "unit_of_measurement": unit,
     }
 
@@ -1011,6 +1019,9 @@ async def _bridge_seam_after_delay(
 # statistics view then shows as that month's value. Mean-type statistics
 # have no running sum, so (unlike the energy backfill) nothing is cleared
 # and no seam bridging is needed; re-running replaces rows in place.
+#
+# For MONTHLY_COMPARISON_TYPES the same month-ends also yield
+# ``<slug>_vs_avg_month``: that month alone, from consecutive differences.
 
 # Month-end 12:00 UTC is inside that day in Europe/Berlin (and any UTC+/-11
 # zone). Rows must start on the top of an hour or the import is rejected.
@@ -1035,20 +1046,39 @@ def _comparison_month_ends(abdatum_iso: str, bisdatum_iso: str) -> list[str]:
     return month_ends
 
 
-def _comparison_row(payload: dict) -> tuple[float | None, float | None]:
-    """Return ``(your_consumption, building_average)`` from a CumuConsLGCompSet payload."""
-    for row in _results(payload):
-        you = _to_float(row.get("Verbrauch"))
-        them = _to_float(row.get("LgVerbrauch"))
-        if you is not None and them is not None:
-            return you, them
-    return None, None
+# Error code the portal returns for months before the unit had remotely
+# readable meters. DatesSet still lists those months.
+_NOT_METERED_CODE = "/BME/NP_UVI/001"
+
+
+def _monthly_comparison_rows(
+    month_ends: list[str], payloads: list[dict]
+) -> list[tuple[str, float]]:
+    """Return ``[(month_end_iso, percent), ...]`` for single months of one year."""
+    rows: list[tuple[str, float]] = []
+    previous: tuple[float, float] | None = (0.0, 0.0)
+    seen_value = False
+    for month_end, payload in zip(month_ends, payloads):
+        current = _comparison_row(payload)
+        if current is None:
+            # Months before metering began keep the zero baseline. Any other
+            # gap must not: the next difference would span several months.
+            code = (payload.get("error") or {}).get("code")
+            if seen_value or code != _NOT_METERED_CODE:
+                previous = None
+            continue
+        seen_value = True
+        percent = _month_comparison_pct(current, previous)
+        previous = current
+        if percent is not None:
+            rows.append((month_end, percent))
+    return rows
 
 
 async def _fetch_comparison_history(
     client, nutzein: str, partner: str, energy_types: list[str]
 ) -> dict[str, list[tuple[str, float]]]:
-    """Return ``{energy_type: [(month_end_iso, percent), ...]}`` for all closed months."""
+    """Return ``{object_id: [(month_end_iso, percent), ...]}`` for all closed months."""
     from urllib.parse import quote
 
     filter_qs = quote(
@@ -1079,6 +1109,7 @@ async def _fetch_comparison_history(
         kotyp, in_kwh = kotyp_unit
         in_kwh_lit = "true" if in_kwh else "false"
         rows: list[tuple[str, float]] = []
+        month_rows: list[tuple[str, float]] = []
         for abdatum, bisdatum in years:
             # Bisdatum is the last *closed* month-end, so the in-progress
             # month is skipped here; the live fetch owns it.
@@ -1113,14 +1144,15 @@ async def _fetch_comparison_history(
                     f"{len(month_ends)} month-ends ({energy_type} {abdatum[:4]})"
                 )
             for month_end, payload in zip(month_ends, payloads):
-                you, them = _comparison_row(payload)
-                if you is None or them is None or them == 0:
+                pair = _comparison_row(payload)
+                if pair is None or pair[1] == 0:
                     _LOGGER.info(
                         "Comparison backfill: %s %s has no comparison value",
                         energy_type,
                         month_end,
                     )
                     continue
+                you, them = pair
                 percent = round(you / them * 100, 1)
                 _LOGGER.info(
                     "Comparison backfill: %s %s you=%s building=%s -> %.1f%%",
@@ -1131,7 +1163,12 @@ async def _fetch_comparison_history(
                     percent,
                 )
                 rows.append((month_end, percent))
-        history[energy_type] = rows
+            if energy_type in MONTHLY_COMPARISON_TYPES:
+                month_rows.extend(_monthly_comparison_rows(month_ends, payloads))
+        slug = energy_type.lower().replace(" ", "_")
+        history[f"{slug}_vs_avg"] = rows
+        if energy_type in MONTHLY_COMPARISON_TYPES:
+            history[f"{slug}_vs_avg_month"] = month_rows
     return history
 
 
@@ -1201,7 +1238,7 @@ async def backfill_comparison_history(
     energy_types: list[str],
     http_timeout: float = 60.0,
 ) -> None:
-    """Rebuild monthly building-comparison (``<slug>_vs_avg``) history."""
+    """Rebuild building-comparison (``_vs_avg`` / ``_vs_avg_month``) history."""
     import httpx
 
     start = time.monotonic()
@@ -1228,9 +1265,8 @@ async def backfill_comparison_history(
         unique_id_map = {}
 
     ws_id = 1
-    for energy_type, rows in history.items():
-        slug = energy_type.lower().replace(" ", "_")
-        unique_id = f"brunata_fetcher_{slug}_vs_avg"
+    for object_id, rows in history.items():
+        unique_id = f"brunata_fetcher_{object_id}"
         statistic_id = _resolve_statistic_id(
             unique_id_map, unique_id, f"sensor.{unique_id}"
         )

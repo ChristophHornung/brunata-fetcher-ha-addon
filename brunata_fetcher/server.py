@@ -21,7 +21,7 @@ from urllib import request as urlrequest
 
 import paho.mqtt.client as mqtt
 
-from _brunata_api import fetch as _brunata_fetch
+from _brunata_api import MONTHLY_COMPARISON_TYPES, fetch as _brunata_fetch
 from _brunata_backfill import (
     backfill_comparison_history as _brunata_backfill_comparison,
     backfill_history as _brunata_backfill,
@@ -365,13 +365,15 @@ def _clear_removed_energy_type_entities(
 ) -> None:
     """Remove HA entities for disabled energy types via retained empty payloads.
 
-    Also clears the matching ``<slug>_vs_avg`` comparison entity and the
+    Also clears the matching ``<slug>_vs_avg`` comparison entities and the
     ``heizung_wb`` weather-adjusted variant when Heizung itself is disabled.
     """
     disabled = set(_ENERGY_TYPES).difference(selected_energy_types)
     for energy_type in disabled:
         slug = energy_type.lower().replace(" ", "_")
         object_ids = [slug, f"{slug}_vs_avg"]
+        if energy_type in MONTHLY_COMPARISON_TYPES:
+            object_ids.append(f"{slug}_vs_avg_month")
         if energy_type == "Heizung":
             object_ids.append("heizung_wb")
         for object_id in object_ids:
@@ -381,11 +383,26 @@ def _clear_removed_energy_type_entities(
 
 
 def _publish_comparison_discovery(client: mqtt.Client, energy_type: str) -> None:
-    """Publish discovery config for the ``<energy_type>_vs_avg`` percentage entity."""
+    """Publish discovery config for the building-comparison percentage entities.
+
+    Every type gets the year-to-date ``<slug>_vs_avg``; types in
+    ``MONTHLY_COMPARISON_TYPES`` also get the single-month ``_vs_avg_month``.
+    """
     slug = energy_type.lower().replace(" ", "_")
-    object_id = f"{slug}_vs_avg"
+    _publish_percentage_discovery(
+        client, f"{slug}_vs_avg", f"{energy_type} vs. Gebäude"
+    )
+    if energy_type in MONTHLY_COMPARISON_TYPES:
+        _publish_percentage_discovery(
+            client, f"{slug}_vs_avg_month", f"{energy_type} vs. Gebäude (Monat)"
+        )
+
+
+def _publish_percentage_discovery(
+    client: mqtt.Client, object_id: str, name: str
+) -> None:
     payload = {
-        "name": f"{energy_type} vs. Gebäude",
+        "name": name,
         "unique_id": f"brunata_fetcher_{object_id}",
         "state_topic": f"brunata_fetcher/sensor/{object_id}/state",
         "unit_of_measurement": "%",
@@ -601,6 +618,19 @@ def _publish_state(
                 str(pct),
             )
             _LOGGER.info("State: %s vs avg = %s%%", energy_type, pct)
+
+    month_comparisons = data.get("comparison_month_pct") or {}
+    if isinstance(month_comparisons, dict):
+        for energy_type, pct in month_comparisons.items():
+            if pct is None:
+                continue
+            slug = energy_type.lower().replace(" ", "_")
+            _publish_mqtt(
+                client,
+                f"brunata_fetcher/sensor/{slug}_vs_avg_month/state",
+                str(pct),
+            )
+            _LOGGER.info("State: %s vs avg (month) = %s%%", energy_type, pct)
 
     rooms_kwh = data.get("rooms_kwh") or {}
     rooms_kwh_wb = data.get("rooms_kwh_witterungsbereinigt") or {}
