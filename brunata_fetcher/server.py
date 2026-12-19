@@ -23,6 +23,7 @@ import paho.mqtt.client as mqtt
 
 from _brunata_api import fetch as _brunata_fetch
 from _brunata_backfill import (
+    backfill_comparison_history as _brunata_backfill_comparison,
     backfill_history as _brunata_backfill,
     signal_live_fetch_completed as _signal_live_fetch_completed,
 )
@@ -100,6 +101,7 @@ _LEGACY_PORTAL_QUERY_SUCCESS_STATE_TOPIC = (
 _PERSISTENT_NOTIFICATION_ID = "brunata_fetcher_portal_query_failed"
 
 _BACKFILL_COMMAND_TOPIC = "brunata_fetcher/cmd/backfill"
+_BACKFILL_COMPARISON_COMMAND_TOPIC = "brunata_fetcher/cmd/backfill_comparison"
 
 # Per-request HTTP timeout (seconds). Generous because the SAP backend can
 # be slow to answer the first call of a cycle on a cold connection, and we'd
@@ -383,6 +385,9 @@ def _publish_comparison_discovery(client: mqtt.Client, energy_type: str) -> None
         "unique_id": f"brunata_fetcher_{object_id}",
         "state_topic": f"brunata_fetcher/sensor/{object_id}/state",
         "unit_of_measurement": "%",
+        # measurement => HA keeps monthly mean statistics, and the
+        # comparison backfill can import history for this entity.
+        "state_class": "measurement",
         "icon": "mdi:home-percent",
         "suggested_display_precision": 0,
         "device": _DEVICE_INFO,
@@ -818,6 +823,36 @@ async def _backfill_watcher(
                 _LOGGER.exception("Backfill failed")
 
 
+async def _comparison_backfill_watcher(
+    event: asyncio.Event,
+    lock: asyncio.Lock,
+    options: dict,
+    energy_types: list[str],
+) -> None:
+    """Run the building-comparison backfill whenever its MQTT command fires."""
+    while True:
+        await event.wait()
+        event.clear()
+        token = _get_supervisor_token()
+        if not token:
+            _LOGGER.error(
+                "Comparison backfill requested but SUPERVISOR_TOKEN is "
+                "unavailable; skipping."
+            )
+            continue
+        async with lock:
+            try:
+                await _brunata_backfill_comparison(
+                    supervisor_token=token,
+                    email=options["email"],
+                    password=options["password"],
+                    energy_types=energy_types,
+                    http_timeout=_HTTP_TIMEOUT_S,
+                )
+            except Exception:
+                _LOGGER.exception("Comparison backfill failed")
+
+
 # --- Main loop ---------------------------------------------------------------
 
 
@@ -854,6 +889,7 @@ async def main() -> None:
     # interleaved logins racing on the shared cookie jar.
     fetch_lock = asyncio.Lock()
     backfill_event = asyncio.Event()
+    comparison_backfill_event = asyncio.Event()
     loop = asyncio.get_running_loop()
 
     def _on_mqtt_message(
@@ -862,13 +898,22 @@ async def main() -> None:
         if msg.topic == _BACKFILL_COMMAND_TOPIC:
             _LOGGER.info("MQTT backfill command received")
             loop.call_soon_threadsafe(backfill_event.set)
+        elif msg.topic == _BACKFILL_COMPARISON_COMMAND_TOPIC:
+            _LOGGER.info("MQTT comparison backfill command received")
+            loop.call_soon_threadsafe(comparison_backfill_event.set)
 
     mqtt_client.on_message = _on_mqtt_message
     mqtt_client.subscribe(_BACKFILL_COMMAND_TOPIC)
+    mqtt_client.subscribe(_BACKFILL_COMPARISON_COMMAND_TOPIC)
     _LOGGER.info("Subscribed to backfill command topic: %s", _BACKFILL_COMMAND_TOPIC)
 
     asyncio.create_task(
         _backfill_watcher(backfill_event, fetch_lock, options, energy_types)
+    )
+    asyncio.create_task(
+        _comparison_backfill_watcher(
+            comparison_backfill_event, fetch_lock, options, energy_types
+        )
     )
 
     cycle = 0

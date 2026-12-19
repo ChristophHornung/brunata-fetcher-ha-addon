@@ -999,3 +999,238 @@ async def _bridge_seam_after_delay(
             max_attempts,
             sorted(pending.keys()),
         )
+
+
+# --- Building-comparison backfill -------------------------------------------
+#
+# The live fetch publishes ``<slug>_vs_avg`` (your consumption as a % of the
+# building average, from ``CumuConsLGCompSet``). The portal answers that set
+# for any month-end ``Bis``, so the history can be rebuilt month by month.
+# Each closed month becomes one hourly long-term statistics row (mean = min =
+# max = the portal's percentage at that month-end), which HA's monthly
+# statistics view then shows as that month's value. Mean-type statistics
+# have no running sum, so — unlike the energy backfill — nothing is cleared
+# and no seam bridging is needed; re-running replaces rows in place.
+
+_COMPARISON_ROW_HOUR_UTC = 12  # month-end 12:00 UTC is inside that day in Europe/Berlin
+
+
+def _comparison_month_ends(abdatum_iso: str, bisdatum_iso: str) -> list[str]:
+    """Return every month-end from ``abdatum``'s month through ``bisdatum``."""
+    start = date.fromisoformat(abdatum_iso).replace(day=1)
+    stop = date.fromisoformat(bisdatum_iso)
+    month_ends: list[str] = []
+    cursor = start
+    while cursor <= stop:
+        if cursor.month == 12:
+            nxt = date(cursor.year + 1, 1, 1)
+        else:
+            nxt = date(cursor.year, cursor.month + 1, 1)
+        month_end = nxt - timedelta(days=1)
+        if month_end <= stop:
+            month_ends.append(month_end.isoformat())
+        cursor = nxt
+    return month_ends
+
+
+def _comparison_row(payload: dict) -> tuple[float | None, float | None]:
+    """Return ``(your_consumption, building_average)`` from a CumuConsLGCompSet payload."""
+    for row in _results(payload):
+        you = _to_float(row.get("Verbrauch"))
+        them = _to_float(row.get("LgVerbrauch"))
+        if you is not None and them is not None:
+            return you, them
+    return None, None
+
+
+async def _fetch_comparison_history(
+    client, nutzein: str, partner: str, energy_types: list[str]
+) -> dict[str, list[tuple[str, float]]]:
+    """Return ``{energy_type: [(month_end_iso, percent), ...]}`` for all closed months."""
+    from urllib.parse import quote
+
+    filter_qs = quote(
+        f"Nutzein eq '{nutzein}' and IsCalendar eq true", safe=""
+    )
+    dates_payloads = await _odata_batch_get(
+        client,
+        _UVI_BASE,
+        [f"DatesSet?sap-client={_SAP_CLIENT}&$expand=Units&$filter={filter_qs}"],
+        user_unit_id=nutzein,
+        contact_person=partner,
+    )
+    years: list[tuple[str, str]] = []
+    for row in _results(dates_payloads[0]):
+        abdatum = _parse_sap_date(row.get("Abdatum"))
+        bisdatum = _parse_sap_date(row.get("Bisdatum"))
+        if abdatum and bisdatum:
+            years.append((abdatum, bisdatum))
+    if not years:
+        raise RuntimeError("DatesSet returned no rows")
+    years.sort()
+
+    history: dict[str, list[tuple[str, float]]] = {}
+    for energy_type in energy_types:
+        kotyp_unit = _ENERGY_TYPE_KOTYP.get(energy_type)
+        if kotyp_unit is None:
+            continue
+        kotyp, in_kwh = kotyp_unit
+        in_kwh_lit = "true" if in_kwh else "false"
+        rows: list[tuple[str, float]] = []
+        for abdatum, bisdatum in years:
+            # Bisdatum is the last *closed* month-end, so the in-progress
+            # month is skipped here — the live fetch owns it.
+            month_ends = _comparison_month_ends(abdatum, bisdatum)
+            if not month_ends:
+                continue
+            inner_gets = [
+                _build_uvi_inner_get(
+                    "CumuConsLGCompSet",
+                    [
+                        f"Nutzein eq '{nutzein}'",
+                        f"Bis eq datetime'{month_end}T00:00:00'",
+                        f"Kotyp eq '{kotyp}'",
+                        f"InKwh eq {in_kwh_lit}",
+                        "KJahr eq true",
+                    ],
+                )
+                for month_end in month_ends
+            ]
+            payloads = await _odata_batch_get(
+                client,
+                _UVI_BASE,
+                inner_gets,
+                user_unit_id=nutzein,
+                contact_person=partner,
+            )
+            for month_end, payload in zip(month_ends, payloads):
+                you, them = _comparison_row(payload)
+                if you is None or them is None or them == 0:
+                    _LOGGER.info(
+                        "Comparison backfill: %s %s has no comparison value",
+                        energy_type,
+                        month_end,
+                    )
+                    continue
+                percent = round(you / them * 100, 1)
+                _LOGGER.info(
+                    "Comparison backfill: %s %s you=%s building=%s -> %.1f%%",
+                    energy_type,
+                    month_end,
+                    you,
+                    them,
+                    percent,
+                )
+                rows.append((month_end, percent))
+        history[energy_type] = rows
+    return history
+
+
+async def _push_mean_statistics(
+    supervisor_token: str,
+    statistic_id: str,
+    unit: str,
+    name: str,
+    stats: list[dict],
+    ws_message_id: int = 1,
+) -> None:
+    """Import mean-type (measurement) statistics rows via recorder/import_statistics."""
+    if not stats:
+        _LOGGER.info("No comparison stats to push for %s; skipping", statistic_id)
+        return
+    import websockets
+
+    metadata = {
+        "has_mean": True,
+        "mean_type": 1,  # arithmetic
+        "has_sum": False,
+        "name": name,
+        "source": "recorder",
+        "statistic_id": statistic_id,
+        "unit_of_measurement": unit,
+    }
+    async with websockets.connect(_WS_URI, max_size=2**24) as ws:
+        await _ws_auth(ws, supervisor_token)
+        await ws.send(
+            json.dumps(
+                {
+                    "id": ws_message_id,
+                    "type": "recorder/import_statistics",
+                    "metadata": metadata,
+                    "stats": stats,
+                }
+            )
+        )
+        result = json.loads(await ws.recv())
+    if not result.get("success"):
+        raise RuntimeError(
+            f"recorder/import_statistics rejected {statistic_id}: {result}"
+        )
+    _LOGGER.info("Imported %d monthly comparison stats for %s", len(stats), statistic_id)
+
+
+def _comparison_stats(rows: list[tuple[str, float]]) -> list[dict]:
+    stats: list[dict] = []
+    for month_end_iso, percent in rows:
+        start = datetime.combine(
+            date.fromisoformat(month_end_iso),
+            datetime.min.time(),
+            tzinfo=timezone.utc,
+        ).replace(hour=_COMPARISON_ROW_HOUR_UTC)
+        stats.append(
+            {"start": start.isoformat(), "mean": percent, "min": percent, "max": percent}
+        )
+    return stats
+
+
+async def backfill_comparison_history(
+    *,
+    supervisor_token: str,
+    email: str,
+    password: str,
+    energy_types: list[str],
+    http_timeout: float = 60.0,
+) -> None:
+    """Rebuild monthly building-comparison (``<slug>_vs_avg``) history."""
+    import httpx
+
+    start = time.monotonic()
+    _LOGGER.info("Comparison backfill: starting, energy_types=%s", energy_types)
+    async with httpx.AsyncClient(
+        headers={"User-Agent": _USER_AGENT},
+        timeout=httpx.Timeout(http_timeout),
+        follow_redirects=True,
+    ) as client:
+        await _login_http(client, email, password)
+        nutzein, partner = await _discover_user_context(client)
+        history = await _fetch_comparison_history(
+            client, nutzein, partner, energy_types
+        )
+
+    try:
+        unique_id_map = await _fetch_unique_id_to_entity_id(supervisor_token)
+    except Exception as ex:
+        _LOGGER.warning(
+            "Comparison backfill: entity_registry lookup failed (%s); "
+            "falling back to default entity_ids",
+            ex,
+        )
+        unique_id_map = {}
+
+    ws_id = 1
+    for energy_type, rows in history.items():
+        slug = energy_type.lower().replace(" ", "_")
+        unique_id = f"brunata_fetcher_{slug}_vs_avg"
+        statistic_id = _resolve_statistic_id(
+            unique_id_map, unique_id, f"sensor.{unique_id}"
+        )
+        await _push_mean_statistics(
+            supervisor_token,
+            statistic_id,
+            "%",
+            name=f"{energy_type} vs. Gebäude",
+            stats=_comparison_stats(rows),
+            ws_message_id=ws_id,
+        )
+        ws_id += 1
+    _LOGGER.info("Comparison backfill: done in %.1fs", time.monotonic() - start)

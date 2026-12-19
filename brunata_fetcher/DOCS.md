@@ -41,6 +41,14 @@ To pull your consumption history back to 2023 into the Energy Dashboard:
 It runs once in the background (a couple of minutes) and is safe to
 re-run.
 
+### Building-comparison history
+
+To fill the "vs. Gebäude" sensors' monthly history (your usage as a % of
+the building average at each month-end, back to 2023), publish to topic
+`brunata_fetcher/cmd/backfill_comparison` the same way. It only adds
+statistics rows for closed months and doesn't touch the energy history,
+so it is safe to run on its own and to re-run.
+
 ## Troubleshooting
 
 - Check the add-on log first.

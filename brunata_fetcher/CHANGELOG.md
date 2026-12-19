@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1
+
+- ✨ Building-comparison sensors ("vs. Gebäude") now keep long-term
+  statistics, so they can be charted per month.
+- ✨ New one-shot comparison backfill: publish to
+  `brunata_fetcher/cmd/backfill_comparison` to rebuild the monthly
+  comparison history back to 2023.
+
 ## 0.4.0
 
 - 🏗️ Login no longer requires a headless Chromium browser — the add-on
