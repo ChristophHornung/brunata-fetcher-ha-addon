@@ -200,8 +200,9 @@ from January 1 through `Bis`.
 **Filter:** `Nutzein, Bis, Kotyp, InKwh, KJahr=true`
 
 The response has three rows, told apart by `Vbkz`. Your own value is the
-`"I"` row, which has always come first; the meaning of the `"Y"` and `"Z"`
-rows is unknown.
+`"I"` row, which has always come first. The `"Y"` and `"Z"` rows look like
+helper values for the portal's chart: they can nearly always be derived from
+the rounded `Verbrauch` and `LgVerbrauch`, so they add no precision.
 
 **Per-row fields:**
 
@@ -211,9 +212,15 @@ rows is unknown.
 | `LgVerbrauch` | Building average, same unit; identical in all three rows |
 | `MassreadTxt` | Display unit, including the normalization (e.g. `kWh/m²`) |
 | `Vbkz` | Row type: `"I"` (you), `"Y"`, `"Z"` |
-| `Refnutzer` | Reference user (anonymous) |
+| `Refnutzer` | National average ("Bundesdurchschnitt" on the Verbrauch page), same unit. Only filled for Heizung and Warmwasser with `InKwh=true` |
 
 Comparison percentage we expose: `your / building × 100`.
+
+We don't use `Refnutzer`. It is a fixed profile: every month-end returned the
+same value in 2024, 2025 and 2026 (49 kWh/m² for a full year of Heizung, 10
+for Warmwasser), so it reflects neither the building nor the weather. It is
+also a year-to-date total in whole numbers, so it has the same precision
+problem as the building average.
 
 **Units and precision** (probed 2026-12-19 over all month-ends of 2025).
 Unlike `CumuConsumptionMonSet`, the values are normalized, and they arrive
@@ -241,6 +248,8 @@ We found no way to get unrounded values:
 - `InKwh=false` only changes the unit; the resolution is barely better.
 - `KJahr` has no effect (see [Query parameters](#query-parameters)).
 - `NP_DASHBOARD_SRV/CumuConsLGCompSet` returns identical numbers.
+- No other entity set in `NP_UVI_SRV` or `NP_DASHBOARD_SRV` has a building
+  value, and the portal's own page shows the same whole numbers.
 - `$metadata` declares both fields as plain `Edm.String` (`MaxLength=36`),
   with no precision or scale.
 
