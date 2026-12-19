@@ -137,6 +137,15 @@ fetch since the backfill — typically within an hour or two of
 triggering. Re-running the backfill later is safe; existing imported
 data is replaced cleanly.
 
+### Building-comparison history
+
+The `*_vs_avg` sensors keep long-term statistics (`state_class: measurement`).
+To rebuild their history, publish to `brunata_fetcher/cmd/backfill_comparison`
+(empty payload) the same way. For every closed month-end since 2023 it queries
+`CumuConsLGCompSet` and imports your year-to-date usage as a % of the building
+average — the same figure the live sensor shows — as one statistics row per
+month. It doesn't touch the energy statistics and is safe to re-run.
+
 ## How query success is evaluated
 
 A cycle is treated as successful only if:

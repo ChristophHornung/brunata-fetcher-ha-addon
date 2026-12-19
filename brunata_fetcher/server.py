@@ -102,6 +102,7 @@ _PERSISTENT_NOTIFICATION_ID = "brunata_fetcher_portal_query_failed"
 
 _BACKFILL_COMMAND_TOPIC = "brunata_fetcher/cmd/backfill"
 _BACKFILL_COMPARISON_COMMAND_TOPIC = "brunata_fetcher/cmd/backfill_comparison"
+_COMMAND_TOPICS = (_BACKFILL_COMMAND_TOPIC, _BACKFILL_COMPARISON_COMMAND_TOPIC)
 
 # Per-request HTTP timeout (seconds). Generous because the SAP backend can
 # be slow to answer the first call of a cycle on a cold connection, and we'd
@@ -136,6 +137,9 @@ def _connect_mqtt(host: str, port: int, user: str, password: str) -> mqtt.Client
         if is_success:
             connected.set()
             _LOGGER.info("MQTT broker connection acknowledged")
+            # (Re)subscribe on every connect: a clean-session reconnect after
+            # a broker restart drops subscriptions.
+            _client.subscribe([(topic, 0) for topic in _COMMAND_TOPICS])
             return
         _LOGGER.error("MQTT connect rejected: rc=%s", reason_code)
 
@@ -903,9 +907,8 @@ async def main() -> None:
             loop.call_soon_threadsafe(comparison_backfill_event.set)
 
     mqtt_client.on_message = _on_mqtt_message
-    mqtt_client.subscribe(_BACKFILL_COMMAND_TOPIC)
-    mqtt_client.subscribe(_BACKFILL_COMPARISON_COMMAND_TOPIC)
-    _LOGGER.info("Subscribed to backfill command topic: %s", _BACKFILL_COMMAND_TOPIC)
+    mqtt_client.subscribe([(topic, 0) for topic in _COMMAND_TOPICS])
+    _LOGGER.info("Subscribed to command topics: %s", ", ".join(_COMMAND_TOPICS))
 
     asyncio.create_task(
         _backfill_watcher(backfill_event, fetch_lock, options, energy_types)

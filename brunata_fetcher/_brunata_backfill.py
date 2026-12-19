@@ -1003,16 +1003,18 @@ async def _bridge_seam_after_delay(
 
 # --- Building-comparison backfill -------------------------------------------
 #
-# The live fetch publishes ``<slug>_vs_avg`` (your consumption as a % of the
-# building average, from ``CumuConsLGCompSet``). The portal answers that set
+# The live fetch publishes ``<slug>_vs_avg`` (your year-to-date consumption
+# as a % of the building average, from ``CumuConsLGCompSet``). The portal answers that set
 # for any month-end ``Bis``, so the history can be rebuilt month by month.
 # Each closed month becomes one hourly long-term statistics row (mean = min =
 # max = the portal's percentage at that month-end), which HA's monthly
 # statistics view then shows as that month's value. Mean-type statistics
-# have no running sum, so — unlike the energy backfill — nothing is cleared
+# have no running sum, so (unlike the energy backfill) nothing is cleared
 # and no seam bridging is needed; re-running replaces rows in place.
 
-_COMPARISON_ROW_HOUR_UTC = 12  # month-end 12:00 UTC is inside that day in Europe/Berlin
+# Month-end 12:00 UTC is inside that day in Europe/Berlin (and any UTC+/-11
+# zone). Rows must start on the top of an hour or the import is rejected.
+_COMPARISON_ROW_HOUR_UTC = 12
 
 
 def _comparison_month_ends(abdatum_iso: str, bisdatum_iso: str) -> list[str]:
@@ -1079,7 +1081,7 @@ async def _fetch_comparison_history(
         rows: list[tuple[str, float]] = []
         for abdatum, bisdatum in years:
             # Bisdatum is the last *closed* month-end, so the in-progress
-            # month is skipped here — the live fetch owns it.
+            # month is skipped here; the live fetch owns it.
             month_ends = _comparison_month_ends(abdatum, bisdatum)
             if not month_ends:
                 continue
@@ -1103,6 +1105,13 @@ async def _fetch_comparison_history(
                 user_unit_id=nutzein,
                 contact_person=partner,
             )
+            if len(payloads) != len(month_ends):
+                # _parse_batch_response drops non-JSON parts; zipping a short
+                # list would shift values onto the wrong months.
+                raise RuntimeError(
+                    f"$batch returned {len(payloads)} payloads for "
+                    f"{len(month_ends)} month-ends ({energy_type} {abdatum[:4]})"
+                )
             for month_end, payload in zip(month_ends, payloads):
                 you, them = _comparison_row(payload)
                 if you is None or them is None or them == 0:
@@ -1130,7 +1139,7 @@ async def _push_mean_statistics(
     supervisor_token: str,
     statistic_id: str,
     unit: str,
-    name: str,
+    name: str | None,
     stats: list[dict],
     ws_message_id: int = 1,
 ) -> None:
@@ -1147,6 +1156,7 @@ async def _push_mean_statistics(
         "name": name,
         "source": "recorder",
         "statistic_id": statistic_id,
+        "unit_class": None,  # "%" has no unit converter
         "unit_of_measurement": unit,
     }
     async with websockets.connect(_WS_URI, max_size=2**24) as ws:
@@ -1228,7 +1238,8 @@ async def backfill_comparison_history(
             supervisor_token,
             statistic_id,
             "%",
-            name=f"{energy_type} vs. Gebäude",
+            # None, like HA's own entity statistics, so a user rename shows.
+            name=None,
             stats=_comparison_stats(rows),
             ws_message_id=ws_id,
         )

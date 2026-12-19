@@ -43,8 +43,9 @@ re-run.
 
 ### Building-comparison history
 
-To fill the "vs. Gebäude" sensors' monthly history (your usage as a % of
-the building average at each month-end, back to 2023), publish to topic
+To fill the "vs. Gebäude" sensors' monthly history (your year-to-date
+usage as a % of the building average at each month-end, back to 2023 —
+the same figure the live sensor shows), publish to topic
 `brunata_fetcher/cmd/backfill_comparison` the same way. It only adds
 statistics rows for closed months and doesn't touch the energy history,
 so it is safe to run on its own and to re-run.

@@ -2,11 +2,11 @@
 
 ## 0.4.1
 
-- ✨ Building-comparison sensors ("vs. Gebäude") now keep long-term
-  statistics, so they can be charted per month.
-- ✨ New one-shot comparison backfill: publish to
-  `brunata_fetcher/cmd/backfill_comparison` to rebuild the monthly
-  comparison history back to 2023.
+- ✨ The "vs. Gebäude" sensors now keep long-term history, so they can be
+  charted per month or year.
+- ✨ New comparison backfill fills that history back to 2023 — see
+  "Building-comparison history" in the documentation.
+- 🐛 The backfill commands keep working after the MQTT broker restarts.
 
 ## 0.4.0
 
